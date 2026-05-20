@@ -1,0 +1,15 @@
+# ==============================================================================
+# PROJECT SPECIFIC CORES
+# ==============================================================================
+# Environment files containing sensitive credentials
+.env
+.env.[a-zA-Z]*
+!.env.example
+
+# App-specific mail queues and logs
+pending_mails/
+sent_mails/
+logs/
+
+# Specific data tracks/exports to ignore
+jobs.csv
