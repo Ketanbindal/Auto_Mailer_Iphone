@@ -7,22 +7,26 @@ import urllib.request
 from datetime import datetime
 from email.message import EmailMessage
 
+script_dir = os.path.dirname(os.path.abspath(__file__))
+
+# Go up one level to the root directory (JobAutomation/) and point to .env
+env_path = os.path.join(script_dir, "..", ".env")
+
 # 1. Open and read the .env file line by line
-if os.path.exists(".env"):
-    with open(".env", "r") as file:
+if os.path.exists(env_path):
+    with open(env_path, "r") as file:
         for line in file:
             # Skip empty lines or comments
             if not line.strip() or line.startswith("#"):
                 continue
             
-            # Split the line into KEY and VALUE at the "=" sign
-            key, value = line.strip().split("=", 1)
-            
-            # Clean up any spaces or quotation marks around the value
-            value = value.strip().strip('"').strip("'")
-            
-            # Inject it into Python's environment tracker
-            os.environ[key] = value
+            # Make sure the line actually contains an '=' sign before splitting
+            if "=" in line:
+                key, value = line.strip().split("=", 1)
+                value = value.strip().strip('"').strip("'")
+                os.environ[key.strip()] = value
+else:
+    print(f"Could not find .env file at expected path: {os.path.abspath(env_path)}")
 
 # 2. Get the variables and set them to your names
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL")
@@ -36,7 +40,7 @@ print(f"Webhook: {WEBHOOK_URL}")
 # =========================
 # CONFIG
 # =========================
-
+exit()
 
 BASE_PATH = os.path.expanduser(
     "~/Documents/JobAutomation"
