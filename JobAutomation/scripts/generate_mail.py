@@ -7,7 +7,7 @@ import json
 # =========================
 
 BASE_PATH = os.path.expanduser(
-    "~/Documents/JobAutomation"
+    "~/Documents/Auto_Mailer_Iphone/JobAutomation"
 )
 
 CSV_PATH = os.path.join(

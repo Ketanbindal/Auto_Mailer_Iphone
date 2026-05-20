@@ -43,7 +43,7 @@ print(f"Webhook: {WEBHOOK_URL}")
 exit()
 
 BASE_PATH = os.path.expanduser(
-    "~/Documents/JobAutomation"
+    "~/Documents/Auto_Mailer_Iphone/JobAutomation"
 )
 
 PENDING_PATH = os.path.join(
