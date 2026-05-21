@@ -40,7 +40,6 @@ print(f"Webhook: {WEBHOOK_URL}")
 # =========================
 # CONFIG
 # =========================
-exit()
 
 BASE_PATH = os.path.expanduser(
     "~/Documents/Auto_Mailer_Iphone/JobAutomation"
