@@ -32,6 +32,11 @@ USAGE_FILE = os.path.join(
     "api_usage.json"
 )
 
+MY_INFO_PATH = os.path.join(
+    BASE_PATH,
+    "myinfo.txt"
+)
+
 os.makedirs(
     PENDING_PATH,
     exist_ok=True
@@ -74,6 +79,30 @@ MODEL_CONFIGS = [
     }
 
 ]
+
+# =========================================
+# LOAD MY INFO
+# =========================================
+
+my_info = {}
+
+if os.path.exists(MY_INFO_PATH):
+
+    try:
+
+        with open(
+            MY_INFO_PATH,
+            "r",
+            encoding="utf-8"
+        ) as f:
+
+            my_info = json.load(f)
+
+    except Exception as e:
+
+        print(
+            f"Failed to load myinfo.txt: {e}"
+        )
 
 # =========================================
 # INIT USAGE FILE
@@ -263,6 +292,31 @@ def update_usage(model):
     save_usage()
 
 # =========================================
+# FALLBACK TEMPLATE
+# =========================================
+
+def fallback_template(
+    company,
+    name,
+    role
+):
+
+    return f"""
+Hi {name},
+
+I hope you're doing well.
+
+I recently came across the {role} opportunity at {company} and found it very interesting.
+
+I currently work on Python automation and backend systems and would really appreciate any guidance or referral regarding this role.
+
+Thank you for your time.
+
+Regards,
+Ketan Bindal
+""".strip()
+
+# =========================================
 # GENERATE MAIL
 # =========================================
 
@@ -271,7 +325,8 @@ def generate_mail(
     name,
     role,
     job_id,
-    notes
+    notes,
+    profile_type
 ):
 
     model = get_model()
@@ -291,6 +346,11 @@ def generate_mail(
             "fallback-template"
         )
 
+    candidate_description = my_info.get(
+        profile_type,
+        "Backend-focused Python developer."
+    )
+
     prompt = f"""
 Write a short professional referral request email.
 
@@ -301,21 +361,17 @@ Rules:
 - Avoid robotic wording
 - Respectful and confident
 - Increase chance of recruiter reply
-- Mention backend/python experience naturally
+- Mention technical experience naturally
 - Mention interest in company or role
+- Keep it easy to read
 - Do not use emojis
 - Return only email body
 
 Candidate:
 Ketan Bindal
 
-Skills:
-- Python Automation
-- Backend Development
-- MERN Stack
-- AI/ML Learning
-- PDF Processing
-- Healthcare Projects
+Professional Background:
+{candidate_description}
 
 Job Details:
 Company: {company}
@@ -422,31 +478,6 @@ Receiver Name:
     )
 
 # =========================================
-# FALLBACK TEMPLATE
-# =========================================
-
-def fallback_template(
-    company,
-    name,
-    role
-):
-
-    return f"""
-Hi {name},
-
-I hope you're doing well.
-
-I recently came across the {role} opportunity at {company} and found it very interesting.
-
-I currently work on Python automation and backend systems, including healthcare and document-processing projects, and would really appreciate any guidance or referral regarding this role.
-
-Thank you for your time.
-
-Regards,
-Ketan Bindal
-""".strip()
-
-# =========================================
 # CHECK CSV EXISTS
 # =========================================
 
@@ -495,6 +526,11 @@ for row in rows:
     job_id = row["Job ID"].strip()
 
     notes = row["Notes"].strip()
+
+    profile_type = row.get(
+        "Profile",
+        "backend"
+    ).strip()
 
     # =========================================
     # UNIQUE FOLDER NAME
@@ -560,7 +596,8 @@ for row in rows:
         name,
         role,
         job_id,
-        notes
+        notes,
+        profile_type
     )
 
     # =========================================
@@ -623,6 +660,8 @@ for row in rows:
         "role": role,
 
         "job_id": job_id,
+
+        "profile_type": profile_type,
 
         "status": "Generated",
 
