@@ -41,7 +41,7 @@ os.makedirs(
 
 GEMINI_API_KEY = GEMINI_API_KEY
 
-FLASH_MODEL = "gemini-2.0-flash"
+FLASH_MODEL =  "gemini-2.5-flash"
 
 GEMMA_MODEL = "gemma-3-27b-it"
 
