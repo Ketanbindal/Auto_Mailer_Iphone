@@ -136,6 +136,48 @@ with smtplib.SMTP_SSL(
             # =========================
 
             smtp.send_message(msg)
+            with open(
+                CSV_PATH,
+                newline='',
+                encoding='utf-8'
+            ) as file:
+            
+                reader = csv.DictReader(file)
+            
+                csv_rows = list(reader)
+            
+            for csv_row in csv_rows:
+            
+                if (
+                    csv_row["Email"].strip() == recipient
+                    and
+                    csv_row["Job ID"].strip()
+                    == metadata["job_id"]
+                ):
+            
+                    csv_row["Status"] = "Sent"
+            
+                    break
+            
+            with open(
+                CSV_PATH,
+                "w",
+                newline='',
+                encoding='utf-8'
+            ) as file:
+            
+                writer = csv.DictWriter(
+                    file,
+                    fieldnames=csv_rows[0].keys()
+                )
+            
+                writer.writeheader()
+            
+                writer.writerows(csv_rows)
+            
+            print(
+                f"Updated local CSV for {recipient}"
+            )
 
             print(
                 f"Mail sent to {recipient}"
