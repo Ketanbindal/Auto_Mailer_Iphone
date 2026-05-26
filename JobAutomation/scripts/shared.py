@@ -86,6 +86,9 @@ WEBHOOK_URL = os.environ.get(
     "WEBHOOK_URL"
 )
 
+GEMINI_API_KEY = os.environ.get(
+    "GEMINI_API_KEY"
+)
 # =========================
 # CREATE FOLDERS
 # =========================
