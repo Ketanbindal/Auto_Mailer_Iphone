@@ -291,22 +291,57 @@ def update_usage(model):
 
     save_usage()
 
+
+# =========================================
+# NORMALIZE HELPERS
+# =========================================
+
+# Names that mean "no specific person" — greet generically
+GENERIC_NAME_VARIANTS = {
+    "hiring team", "hiring manager", "recruitment team",
+    "recruiter", "hr team", "hr", "team", "noting", "none", ""
+}
+
+def is_generic_name(name: str) -> bool:
+    return name.strip().lower() in GENERIC_NAME_VARIANTS
+
+def normalize_notes(notes: str) -> str:
+    """Return empty string if notes carry no real information."""
+    junk = {"noting", "none", "na", "n/a", "-", "nil", ""}
+    return "" if notes.strip().lower() in junk else notes.strip()
+
+def normalize_job_id(job_id: str) -> str:
+    return job_id.strip()
+
+
 # =========================================
 # FALLBACK TEMPLATE
 # =========================================
 
-def fallback_template(
-    company,
-    name,
-    role
-):
+def fallback_template(company, name, role, job_id):
+    """
+    Fallback used when AI model is unavailable.
+    Adapts greeting and job-id line based on available data.
+    """
+
+    # Greeting line
+    if is_generic_name(name):
+        greeting = "Hi Hiring Team,"
+    else:
+        greeting = f"Hi {name},"
+
+    # Job ID line
+    job_id_line = (
+        f" (Job ID: {job_id})"
+        if job_id else ""
+    )
 
     return f"""
-Hi {name},
+{greeting}
 
 I hope you're doing well.
 
-I recently came across the {role} opportunity at {company} and found it very interesting.
+I recently came across the {role} opportunity at {company}{job_id_line} and found it very interesting.
 
 I currently work on Python automation and backend systems and would really appreciate any guidance or referral regarding this role.
 
@@ -316,33 +351,21 @@ Regards,
 Ketan Bindal
 """.strip()
 
+
 # =========================================
 # GENERATE MAIL
 # =========================================
 
-def generate_mail(
-    company,
-    name,
-    role,
-    job_id,
-    notes,
-    profile_type
-):
+def generate_mail(company, name, role, job_id, notes, profile_type):
 
     model = get_model()
 
     if model is None:
 
-        print(
-            "No model available."
-        )
+        print("No model available — using fallback template.")
 
         return (
-            fallback_template(
-                company,
-                name,
-                role
-            ),
+            fallback_template(company, name, role, job_id),
             "fallback-template"
         )
 
@@ -351,21 +374,59 @@ def generate_mail(
         "Backend-focused Python developer."
     )
 
+    # ── Build greeting instruction ────────────────────────────────────────────
+    if is_generic_name(name):
+        greeting_instruction = (
+            "- Address the email to 'Hiring Team' since no specific name is provided"
+        )
+    else:
+        greeting_instruction = (
+            f"- Address the email to '{name}'"
+        )
+
+    # ── Build job ID instruction ──────────────────────────────────────────────
+    if job_id:
+        job_id_instruction = (
+            f"- Mention the Job ID ({job_id}) naturally once in the email"
+        )
+        job_id_line = f"Job ID: {job_id}"
+    else:
+        job_id_instruction = (
+            "- Do NOT mention any Job ID — none was provided. "
+            "Do not invent or guess a Job ID."
+        )
+        job_id_line = "Job ID: Not provided"
+
+    # ── Build notes instruction ───────────────────────────────────────────────
+    clean_notes = normalize_notes(notes)
+
+    if clean_notes:
+        notes_instruction = (
+            f"- Use these additional details to personalise the email:\n  {clean_notes}"
+        )
+    else:
+        notes_instruction = (
+            "- No additional notes were provided. "
+            "Write a confident, authentic email based only on the company and role."
+        )
+
     prompt = f"""
 Write a short professional referral request email.
 
 Rules:
 - Keep under 120 words
-- Human sounding
-- Interesting and concise
+- Human sounding, interesting and concise
 - Avoid robotic wording
 - Respectful and confident
 - Increase chance of recruiter reply
 - Mention technical experience naturally
-- Mention interest in company or role
+- Mention interest in the company or role
 - Keep it easy to read
 - Do not use emojis
-- Return only email body
+- Return ONLY the email body — no subject line, no extra commentary
+{greeting_instruction}
+{job_id_instruction}
+{notes_instruction}
 
 Candidate:
 Ketan Bindal
@@ -376,13 +437,10 @@ Professional Background:
 Job Details:
 Company: {company}
 Role: {role}
-Job ID: {job_id}
-
-Additional Notes / Job Description:
-{notes}
+{job_id_line}
 
 Receiver Name:
-{name}
+{name if not is_generic_name(name) else "Hiring Team"}
 """
 
     url = (
@@ -403,13 +461,9 @@ Receiver Name:
         ]
     }
 
-    data = json.dumps(
-        payload
-    ).encode("utf-8")
+    data = json.dumps(payload).encode("utf-8")
 
-    headers = {
-        "Content-Type": "application/json"
-    }
+    headers = {"Content-Type": "application/json"}
 
     request = urllib.request.Request(
         url,
@@ -420,15 +474,9 @@ Receiver Name:
 
     try:
 
-        # =========================================
-        # SMALL DELAY
-        # =========================================
-
         time.sleep(2)
 
-        response = urllib.request.urlopen(
-            request
-        )
+        response = urllib.request.urlopen(request)
 
         response_data = json.loads(
             response.read().decode("utf-8")
@@ -446,59 +494,38 @@ Receiver Name:
 
     except urllib.error.HTTPError as e:
 
-        print(
-            f"HTTP Error: {e.code}"
-        )
+        print(f"HTTP Error: {e.code}")
 
         try:
-
-            error_body = e.read().decode(
-                "utf-8"
-            )
-
+            error_body = e.read().decode("utf-8")
             print(error_body)
-
         except:
-
             pass
 
     except Exception as e:
 
-        print(
-            f"Generation Failed: {e}"
-        )
+        print(f"Generation Failed: {e}")
 
     return (
-        fallback_template(
-            company,
-            name,
-            role
-        ),
+        fallback_template(company, name, role, job_id),
         "fallback-template"
     )
+
 
 # =========================================
 # CHECK CSV EXISTS
 # =========================================
 
 if not os.path.exists(CSV_PATH):
-
     print("jobs.csv not found")
-
     exit()
 
 # =========================================
 # READ CSV
 # =========================================
 
-with open(
-    CSV_PATH,
-    newline='',
-    encoding='utf-8'
-) as file:
-
+with open(CSV_PATH, newline='', encoding='utf-8') as file:
     reader = csv.DictReader(file)
-
     rows = list(reader)
 
 generated_count = 0
@@ -512,80 +539,60 @@ for row in rows:
     status = row["Status"].strip()
 
     if status.lower() != "pending":
-
         continue
 
-    company = row["Company"].strip()
-
-    name = row["Name"].strip()
-
-    email = row["Email"].strip()
-
-    role = row["Role"].strip()
-
-    job_id = row["Job ID"].strip()
-
-    notes = row["Notes"].strip()
-
-    profile_type = row.get(
-        "Profile",
-        "backend"
-    ).strip()
+    company      = row["Company"].strip()
+    name         = row["Name"].strip()
+    email        = row["Email"].strip()
+    role         = row["Role"].strip()
+    job_id       = normalize_job_id(row["Job ID"])          # may be empty
+    notes        = row["Notes"].strip()
+    profile_type = row.get("Profile", "backend").strip()
 
     # =========================================
     # UNIQUE FOLDER NAME
+    # ── If no Job ID, use timestamp so rows
+    #    never collide with each other
     # =========================================
 
+    if job_id:
+        folder_suffix = job_id
+    else:
+        folder_suffix = datetime.now().strftime("%Y%m%d%H%M%S%f")
+
     folder_name = (
-        f"{company}_{job_id}"
+        f"{company}_{folder_suffix}"
         .replace(" ", "_")
     )
 
-    mail_folder = os.path.join(
-        PENDING_PATH,
-        folder_name
-    )
-
-    body_file = os.path.join(
-        mail_folder,
-        "body.txt"
-    )
+    mail_folder = os.path.join(PENDING_PATH, folder_name)
+    body_file   = os.path.join(mail_folder, "body.txt")
 
     # =========================================
     # SKIP IF ALREADY GENERATED
     # =========================================
 
     if os.path.exists(body_file):
-
-        print(
-            f"Already Generated: "
-            f"{folder_name}"
-        )
-
+        print(f"Already Generated: {folder_name}")
         continue
 
     # =========================================
     # CREATE FOLDER
     # =========================================
 
-    os.makedirs(
-        mail_folder,
-        exist_ok=True
-    )
+    os.makedirs(mail_folder, exist_ok=True)
 
     # =========================================
     # SUBJECT
+    # ── Omit Job ID from subject if not given
     # =========================================
 
-    subject = (
-        f"Referral Request for "
-        f"{role} | {company}"
-    )
+    if job_id:
+        subject = f"Referral Request for {role} | {company} | Job ID: {job_id}"
+    else:
+        subject = f"Referral Request for {role} | {company}"
 
-    print(
-        f"Generating mail for: "
-        f"{company}"
-    )
+    print(f"Generating mail for: {company} | Role: {role} | Job ID: {job_id or 'N/A'}")
 
     # =========================================
     # GENERATE AI MAIL
@@ -601,48 +608,16 @@ for row in rows:
     )
 
     # =========================================
-    # SAVE recipient.txt
+    # SAVE FILES
     # =========================================
 
-    with open(
-        os.path.join(
-            mail_folder,
-            "recipient.txt"
-        ),
-        "w",
-        encoding="utf-8"
-    ) as f:
-
+    with open(os.path.join(mail_folder, "recipient.txt"), "w", encoding="utf-8") as f:
         f.write(email)
 
-    # =========================================
-    # SAVE subject.txt
-    # =========================================
-
-    with open(
-        os.path.join(
-            mail_folder,
-            "subject.txt"
-        ),
-        "w",
-        encoding="utf-8"
-    ) as f:
-
+    with open(os.path.join(mail_folder, "subject.txt"), "w", encoding="utf-8") as f:
         f.write(subject)
 
-    # =========================================
-    # SAVE body.txt
-    # =========================================
-
-    with open(
-        os.path.join(
-            mail_folder,
-            "body.txt"
-        ),
-        "w",
-        encoding="utf-8"
-    ) as f:
-
+    with open(os.path.join(mail_folder, "body.txt"), "w", encoding="utf-8") as f:
         f.write(body)
 
     # =========================================
@@ -650,85 +625,37 @@ for row in rows:
     # =========================================
 
     metadata = {
-
-        "company": company,
-
-        "name": name,
-
-        "email": email,
-
-        "role": role,
-
-        "job_id": job_id,
-
+        "company":      company,
+        "name":         name,
+        "email":        email,
+        "role":         role,
+        "job_id":       job_id,          # stored as empty string if not given
         "profile_type": profile_type,
-
-        "status": "Generated",
-
-        "model_used": model_used,
-
-        "generated_at": datetime.now().strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        "status":       "Generated",
+        "model_used":   model_used,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
 
-    with open(
-        os.path.join(
-            mail_folder,
-            "metadata.json"
-        ),
-        "w",
-        encoding="utf-8"
-    ) as f:
-
-        json.dump(
-            metadata,
-            f,
-            indent=4
-        )
+    with open(os.path.join(mail_folder, "metadata.json"), "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=4)
 
     generated_count += 1
 
-    print(
-        f"Generated: {folder_name}"
-    )
-
-    print(
-        f"Model Used: {model_used}"
-    )
+    print(f"Generated : {folder_name}")
+    print(f"Model Used: {model_used}")
 
 # =========================================
 # FINAL OUTPUT
 # =========================================
 
-print(
-    f"\nTotal Generated Mails: "
-    f"{generated_count}"
-)
-
+print(f"\nTotal Generated Mails: {generated_count}")
 print("\nUsage Summary:\n")
 
-for model_name, model_usage in usage_data[
-    "usage"
-].items():
+for model_name, model_usage in usage_data["usage"].items():
 
-    print(
-        f"{model_name}"
-    )
+    print(f"{model_name}")
+    print(f"Daily: {model_usage.get('daily', 0)}")
 
-    print(
-        f"Daily: "
-        f"{model_usage.get('daily', 0)}"
-    )
-
-    minute_data = model_usage.get(
-        "minute",
-        {}
-    )
-
-    print(
-        f"Current Minute Count: "
-        f"{minute_data.get('count', 0)}"
-    )
-
+    minute_data = model_usage.get("minute", {})
+    print(f"Current Minute Count: {minute_data.get('count', 0)}")
     print()
