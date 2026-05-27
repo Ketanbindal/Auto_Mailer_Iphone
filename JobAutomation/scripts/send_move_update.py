@@ -121,16 +121,45 @@ with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
                 shutil.rmtree(folder_path)
                 print(f"  Removed stale pending folder: {folder}")
 
-            # Ensure jobs.csv is marked Sent
+            # Ensure jobs.csv is marked Sent + webhook is triggered via log
             try:
                 meta_path = os.path.join(sent_dest, "metadata.json")
                 if os.path.exists(meta_path):
                     with open(meta_path, encoding="utf-8") as f:
                         meta = json.load(f)
+
                     mark_job_sent(meta["job_id"], jobs_rows, jobs_fieldnames)
                     print(f"  Marked Sent in jobs.csv: {meta['job_id']}")
+
+                    # ── FIX: write to success log so Step 3 sends webhook ─────
+                    # Only write if not already present in log
+                    already_logged = False
+                    if os.path.exists(SUCCESS_LOG_PATH):
+                        with open(SUCCESS_LOG_PATH, newline="", encoding="utf-8") as lf:
+                            log_reader = csv.DictReader(lf)
+                            for log_row in log_reader:
+                                if log_row.get("folder", "").strip() == folder:
+                                    already_logged = True
+                                    break
+
+                    if not already_logged:
+                        recipient_path = os.path.join(sent_dest, "recipient.txt")
+                        subject_path   = os.path.join(sent_dest, "subject.txt")
+                        recipient = (
+                            open(recipient_path, encoding="utf-8").read().strip()
+                            if os.path.exists(recipient_path) else "unknown"
+                        )
+                        subject = (
+                            open(subject_path, encoding="utf-8").read().strip()
+                            if os.path.exists(subject_path) else "unknown"
+                        )
+                        write_success_log(folder, recipient, subject, meta["job_id"])
+                        print(f"  Written to success log for webhook: {folder}")
+                    else:
+                        print(f"  Already in success log, skipping log write: {folder}")
+
             except Exception as e:
-                print(f"  Could not update jobs.csv for {folder}: {e}")
+                print(f"  Could not update jobs.csv/log for {folder}: {e}")
 
             continue
 
