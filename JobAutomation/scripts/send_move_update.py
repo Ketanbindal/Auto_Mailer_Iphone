@@ -1,327 +1,440 @@
-import os
 import csv
+import hashlib
 import json
+import os
 import shutil
 import smtplib
+import time
 import urllib.request
-from email.message import EmailMessage
 from datetime import datetime
+from email.message import EmailMessage
 
 from shared import *
 
-# =============================================================================
-# HOW RESEND RISK IS ELIMINATED — 4 LAYERS OF PROTECTION
-# =============================================================================
-#
-#  1. LOCK FILE  — written inside pending/<folder>/sending.lock BEFORE smtp
-#                  If process crashes mid-send, lock blocks any future attempt
-#
-#  2. SENT FOLDER CHECK — if folder already exists in sent_mails/, skip it
-#                         and clean up pending + jobs.csv automatically
-#
-#  3. jobs.csv STATUS — "Sent" rows are skipped; updated to "Sent" after send
-#
-#  4. SUCCESS LOG — tracks sheet_updated / moved per folder
-#
-# =============================================================================
+# =========================================
+# LOAD .env FALLBACKS
+# =========================================
 
-LOCK_FILENAME = "sending.lock"
+script_dir = os.path.dirname(os.path.abspath(__file__))
+env_path = os.path.join(script_dir, "..", ".env")
+
+if os.path.exists(env_path):
+    with open(env_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip() or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.strip().split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+_g = globals()
+
+BASE_PATH = _g.get("BASE_PATH") or os.path.expanduser(
+    "~/Documents/Auto_Mailer_Iphone/JobAutomation"
+)
+PENDING_PATH = _g.get("PENDING_PATH") or os.path.join(BASE_PATH, "pending_mails")
+SENT_PATH = _g.get("SENT_PATH") or os.path.join(BASE_PATH, "sent_mails")
+LOGS_PATH = _g.get("LOGS_PATH") or os.path.join(BASE_PATH, "logs")
+CSV_PATH = _g.get("CSV_PATH") or os.path.join(BASE_PATH, "jobs.csv")
+RESUME_PATH = _g.get("RESUME_PATH") or os.path.join(
+    BASE_PATH, "resumes", "python_resume.pdf"
+)
+SUCCESS_LOG_PATH = _g.get("SUCCESS_LOG_PATH") or os.path.join(
+    LOGS_PATH, "success_log.csv"
+)
+SENT_HISTORY_PATH = _g.get("SENT_HISTORY_PATH") or os.path.join(
+    LOGS_PATH, "sent_history.csv"
+)
+FAILED_HISTORY_PATH = _g.get("FAILED_HISTORY_PATH") or os.path.join(
+    LOGS_PATH, "failed_history.csv"
+)
+
+SENDER_EMAIL = _g.get("SENDER_EMAIL") or os.environ.get("SENDER_EMAIL")
+APP_PASSWORD = _g.get("APP_PASSWORD") or os.environ.get("APP_PASSWORD")
+WEBHOOK_URL = _g.get("WEBHOOK_URL") or os.environ.get("WEBHOOK_URL")
+
+os.makedirs(PENDING_PATH, exist_ok=True)
+os.makedirs(SENT_PATH, exist_ok=True)
+os.makedirs(LOGS_PATH, exist_ok=True)
+
+SUCCESS_HEADERS = [
+    "folder",
+    "email",
+    "job_id",
+    "company",
+    "name",
+    "role",
+    "object_id",
+    "sheet_updated",
+    "moved",
+    "timestamp"
+]
 
 
-# =============================================================================
+# =========================================
 # HELPERS
-# =============================================================================
+# =========================================
 
-def load_jobs_csv():
-    """Returns (rows, fieldnames) from jobs.csv"""
-    if not os.path.exists(CSV_PATH):
-        return [], []
-    with open(CSV_PATH, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
-        fieldnames = reader.fieldnames or []
-    return rows, fieldnames
+def normalize_field(value: str) -> str:
+    return " ".join((value or "").strip().lower().split())
 
 
-def save_jobs_csv(rows, fieldnames):
+def normalize_job_id(job_id: str) -> str:
+    junk = {"none", "na", "n/a", "-", "nil"}
+    cleaned = (job_id or "").strip()
+    return "" if cleaned.lower() in junk else cleaned
+
+
+def generate_object_id(
+    email: str,
+    name: str,
+    company: str,
+    role: str,
+    job_id: str = ""
+) -> str:
+    """
+    Deterministic 12-char ID built from email, name, company, role,
+    and job_id (if present). Matches generate_mail.py identically.
+    """
+    raw_key = "|".join([
+        normalize_field(email),
+        normalize_field(name),
+        normalize_field(company),
+        normalize_field(role),
+        normalize_field(job_id),
+    ])
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
+    return f"obj_{digest}"
+
+
+def load_success_log() -> list:
+    if not os.path.exists(SUCCESS_LOG_PATH) or os.path.getsize(SUCCESS_LOG_PATH) == 0:
+        with open(SUCCESS_LOG_PATH, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow(SUCCESS_HEADERS)
+        return []
+
+    with open(SUCCESS_LOG_PATH, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def save_success_log(log_rows: list):
+    with open(SUCCESS_LOG_PATH, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=SUCCESS_HEADERS)
+        writer.writeheader()
+        for r in log_rows:
+            clean_row = {h: r.get(h, "") for h in SUCCESS_HEADERS}
+            writer.writerow(clean_row)
+
+
+def collect_already_sent_ids(csv_rows: list) -> set:
+    sent_ids = set()
+
+    # 1. Check sent_mails/ metadata
+    for sent_folder in os.listdir(SENT_PATH):
+        meta_file = os.path.join(SENT_PATH, sent_folder, "metadata.json")
+        if os.path.exists(meta_file):
+            try:
+                with open(meta_file, encoding="utf-8") as f:
+                    m = json.load(f)
+                sent_ids.add(generate_object_id(
+                    m.get("email", ""),
+                    m.get("name", ""),
+                    m.get("company", ""),
+                    m.get("role", ""),
+                    normalize_job_id(m.get("job_id", ""))
+                ))
+            except Exception:
+                pass
+
+    # 2. Check rows already marked Sent in jobs.csv
+    for r in csv_rows:
+        if r.get("Status", "").strip().lower() == "sent":
+            sent_ids.add(generate_object_id(
+                r.get("Email", ""),
+                r.get("Name", ""),
+                r.get("Company", ""),
+                r.get("Role", ""),
+                normalize_job_id(r.get("Job ID", ""))
+            ))
+
+    return sent_ids
+
+
+# =========================================
+# LOAD CSV & SUCCESS LOG
+# =========================================
+
+if not os.path.exists(RESUME_PATH):
+    print(f"Resume PDF not found at: {RESUME_PATH}")
+    exit()
+
+if not os.path.exists(CSV_PATH):
+    print(f"jobs.csv not found at: {CSV_PATH}")
+    exit()
+
+with open(CSV_PATH, newline="", encoding="utf-8") as f:
+    reader = csv.DictReader(f)
+    csv_fieldnames = reader.fieldnames or [
+        "Company", "Name", "Email", "Role", "Job ID", "Notes", "Status"
+    ]
+    rows = list(reader)
+
+success_rows = load_success_log()
+logged_folders = {r.get("folder", ""): r for r in success_rows}
+already_sent_ids = collect_already_sent_ids(rows)
+
+
+# =========================================
+# STEP 1 — SENDING EMAILS
+# =========================================
+
+print("==================================================")
+print("STEP 1 — Sending emails")
+print("==================================================")
+
+pending_folders = sorted(
+    f for f in os.listdir(PENDING_PATH)
+    if os.path.isdir(os.path.join(PENDING_PATH, f))
+)
+
+csv_changed = False
+
+if not pending_folders:
+    print("No pending mail folders found.")
+else:
+    for folder in pending_folders:
+        folder_path = os.path.join(PENDING_PATH, folder)
+        recipient_path = os.path.join(folder_path, "recipient.txt")
+        subject_path = os.path.join(folder_path, "subject.txt")
+        body_path = os.path.join(folder_path, "body.txt")
+        metadata_path = os.path.join(folder_path, "metadata.json")
+        lock_path = os.path.join(folder_path, "sending.lock")
+
+        if not os.path.exists(metadata_path) or not os.path.exists(body_path):
+            print(f"Skipping invalid folder (missing files): {folder}")
+            continue
+
+        with open(recipient_path, encoding="utf-8") as f:
+            recipient = f.read().strip()
+        with open(subject_path, encoding="utf-8") as f:
+            subject = f.read().strip()
+        with open(body_path, encoding="utf-8") as f:
+            body = f.read()
+        with open(metadata_path, encoding="utf-8") as f:
+            metadata = json.load(f)
+
+        company = metadata.get("company", "")
+        name = metadata.get("name", "")
+        role = metadata.get("role", "")
+        job_id = normalize_job_id(metadata.get("job_id", ""))
+
+        obj_id = generate_object_id(recipient, name, company, role, job_id)
+
+        matched_rows = [
+            r for r in rows
+            if generate_object_id(
+                r.get("Email", ""),
+                r.get("Name", ""),
+                r.get("Company", ""),
+                r.get("Role", ""),
+                normalize_job_id(r.get("Job ID", ""))
+            ) == obj_id
+        ]
+        pending_rows = [
+            r for r in matched_rows
+            if r.get("Status", "").strip().lower() == "pending"
+        ]
+
+        is_already_sent = (
+            obj_id in already_sent_ids
+            or metadata.get("status", "").strip().lower() == "sent"
+            or os.path.exists(os.path.join(SENT_PATH, folder))
+        )
+
+        # Already sent earlier -> still update Pending -> Sent in jobs.csv & sheet
+        if is_already_sent:
+            for r in pending_rows:
+                r["Status"] = "Sent"
+                csv_changed = True
+
+            if metadata.get("status", "").strip().lower() != "sent":
+                metadata["object_id"] = obj_id
+                metadata["status"] = "Sent"
+                with open(metadata_path, "w", encoding="utf-8") as f:
+                    json.dump(metadata, f, indent=4)
+
+            if folder not in logged_folders:
+                entry = {
+                    "folder": folder,
+                    "email": recipient,
+                    "job_id": job_id,
+                    "company": company,
+                    "name": name,
+                    "role": role,
+                    "object_id": obj_id,
+                    "sheet_updated": "no",
+                    "moved": "no",
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                }
+                success_rows.append(entry)
+                logged_folders[folder] = entry
+
+            print(f"Already sent, synced Pending -> Sent: {folder}")
+            continue
+
+        if not pending_rows:
+            print(f"Skipping (no Pending row in jobs.csv): {folder}")
+            continue
+
+        # Create sending.lock before SMTP send
+        with open(lock_path, "w", encoding="utf-8") as lf:
+            lf.write(str(datetime.now()))
+
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = SENDER_EMAIL
+            msg["To"] = recipient
+            msg.set_content(body)
+
+            with open(RESUME_PATH, "rb") as rf:
+                msg.add_attachment(
+                    rf.read(),
+                    maintype="application",
+                    subtype="pdf",
+                    filename=os.path.basename(RESUME_PATH)
+                )
+
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+                smtp.login(SENDER_EMAIL, APP_PASSWORD)
+                smtp.send_message(msg)
+
+            print(f"Mail sent to {recipient} ({folder})")
+
+            for r in pending_rows:
+                r["Status"] = "Sent"
+                csv_changed = True
+
+            metadata["object_id"] = obj_id
+            metadata["status"] = "Sent"
+            metadata["sent_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(metadata_path, "w", encoding="utf-8") as f:
+                json.dump(metadata, f, indent=4)
+
+            already_sent_ids.add(obj_id)
+
+            entry = {
+                "folder": folder,
+                "email": recipient,
+                "job_id": job_id,
+                "company": company,
+                "name": name,
+                "role": role,
+                "object_id": obj_id,
+                "sheet_updated": "no",
+                "moved": "no",
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+            success_rows.append(entry)
+            logged_folders[folder] = entry
+
+            history_exists = os.path.exists(SENT_HISTORY_PATH)
+            with open(SENT_HISTORY_PATH, "a", newline="", encoding="utf-8") as hf:
+                writer = csv.writer(hf)
+                if not history_exists:
+                    writer.writerow(["Timestamp", "Recipient", "Subject"])
+                writer.writerow([datetime.now(), recipient, subject])
+
+            time.sleep(2)
+
+        except Exception as e:
+            if os.path.exists(lock_path):
+                os.remove(lock_path)
+            print(f"Failed for {recipient}: {e}")
+
+            failed_exists = os.path.exists(FAILED_HISTORY_PATH)
+            with open(FAILED_HISTORY_PATH, "a", newline="", encoding="utf-8") as ff:
+                writer = csv.writer(ff)
+                if not failed_exists:
+                    writer.writerow(["Timestamp", "Recipient", "Error"])
+                writer.writerow([datetime.now(), recipient, str(e)])
+
+if csv_changed:
     with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=csv_fieldnames)
         writer.writeheader()
         writer.writerows(rows)
 
-
-def mark_job_sent(job_id, rows, fieldnames):
-    """Mark matching job_id row as Sent and save immediately."""
-    for row in rows:
-        if row.get("Job ID", "").strip() == str(job_id).strip():
-            row["Status"] = "Sent"
-            break
-    save_jobs_csv(rows, fieldnames)
-
-
-def write_success_log(folder, recipient, subject, job_id):
-    log_exists = os.path.exists(SUCCESS_LOG_PATH)
-    with open(SUCCESS_LOG_PATH, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not log_exists:
-            writer.writerow([
-                "timestamp", "folder", "email", "subject",
-                "job_id", "sheet_updated", "moved"
-            ])
-        writer.writerow([
-            datetime.now().isoformat(),
-            folder, recipient, subject, job_id,
-            "no", "no"
-        ])
-
-
-# =============================================================================
-# STEP 0 — GUARDS
-# =============================================================================
-
-if not os.path.exists(RESUME_PATH):
-    print("Resume not found")
-    exit()
-
-mail_folders = os.listdir(PENDING_PATH)
-
-if not mail_folders:
-    print("No pending mails")
-    exit()
-
-jobs_rows, jobs_fieldnames = load_jobs_csv()
-
-
-# =============================================================================
-# STEP 1 — SEND EMAILS
-# =============================================================================
-
-print("=" * 50)
-print("STEP 1 — Sending emails")
-print("=" * 50)
-
-with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-
-    smtp.login(SENDER_EMAIL, APP_PASSWORD)
-
-    for folder in mail_folders:
-
-        folder_path = os.path.join(PENDING_PATH, folder)
-        lock_path   = os.path.join(folder_path, LOCK_FILENAME)
-        sent_dest   = os.path.join(SENT_PATH, folder)
-
-        # ── LAYER 2: folder already exists in sent_mails ─────────────────────
-        # This handles the case where the folder was moved but jobs.csv / log
-        # were not updated (e.g. crash during step 2/3 on a previous run).
-        if os.path.exists(sent_dest):
-            print(f"Already in sent folder, cleaning up: {folder}")
-
-            # Remove from pending if still there
-            if os.path.exists(folder_path):
-                shutil.rmtree(folder_path)
-                print(f"  Removed stale pending folder: {folder}")
-
-            # Ensure jobs.csv is marked Sent + webhook is triggered via log
-            try:
-                meta_path = os.path.join(sent_dest, "metadata.json")
-                if os.path.exists(meta_path):
-                    with open(meta_path, encoding="utf-8") as f:
-                        meta = json.load(f)
-
-                    mark_job_sent(meta["job_id"], jobs_rows, jobs_fieldnames)
-                    print(f"  Marked Sent in jobs.csv: {meta['job_id']}")
-
-                    # ── FIX: write to success log so Step 3 sends webhook ─────
-                    # Only write if not already present in log
-                    already_logged = False
-                    if os.path.exists(SUCCESS_LOG_PATH):
-                        with open(SUCCESS_LOG_PATH, newline="", encoding="utf-8") as lf:
-                            log_reader = csv.DictReader(lf)
-                            for log_row in log_reader:
-                                if log_row.get("folder", "").strip() == folder:
-                                    already_logged = True
-                                    break
-
-                    if not already_logged:
-                        recipient_path = os.path.join(sent_dest, "recipient.txt")
-                        subject_path   = os.path.join(sent_dest, "subject.txt")
-                        recipient = (
-                            open(recipient_path, encoding="utf-8").read().strip()
-                            if os.path.exists(recipient_path) else "unknown"
-                        )
-                        subject = (
-                            open(subject_path, encoding="utf-8").read().strip()
-                            if os.path.exists(subject_path) else "unknown"
-                        )
-                        write_success_log(folder, recipient, subject, meta["job_id"])
-                        print(f"  Written to success log for webhook: {folder}")
-                    else:
-                        print(f"  Already in success log, skipping log write: {folder}")
-
-            except Exception as e:
-                print(f"  Could not update jobs.csv/log for {folder}: {e}")
-
-            continue
-
-        # ── LAYER 1: lock file check ──────────────────────────────────────────
-        if os.path.exists(lock_path):
-            print(f"Skipping (lock exists — already attempted): {folder}")
-            continue
-
-        # ── LAYER 3: jobs.csv status check ───────────────────────────────────
-        try:
-            with open(os.path.join(folder_path, "metadata.json"), encoding="utf-8") as f:
-                metadata = json.load(f)
-        except Exception as e:
-            print(f"Skipping {folder} — could not read metadata: {e}")
-            continue
-
-        job_already_sent = any(
-            row.get("Job ID", "").strip() == str(metadata["job_id"]).strip()
-            and row.get("Status", "").strip().lower() == "sent"
-            for row in jobs_rows
-        )
-
-        if job_already_sent:
-            print(f"Skipping (jobs.csv already Sent): {folder}")
-            continue
-
-        # ── All clear — read email parts ──────────────────────────────────────
-        try:
-            with open(os.path.join(folder_path, "recipient.txt"), encoding="utf-8") as f:
-                recipient = f.read().strip()
-
-            with open(os.path.join(folder_path, "subject.txt"), encoding="utf-8") as f:
-                subject = f.read().strip()
-
-            with open(os.path.join(folder_path, "body.txt"), encoding="utf-8") as f:
-                body = f.read()
-
-            # ── Write lock BEFORE touching SMTP ──────────────────────────────
-            with open(lock_path, "w", encoding="utf-8") as f:
-                f.write(datetime.now().isoformat())
-
-            # ── Build email ───────────────────────────────────────────────────
-            msg            = EmailMessage()
-            msg["Subject"] = subject
-            msg["From"]    = SENDER_EMAIL
-            msg["To"]      = recipient
-            msg.set_content(body)
-
-            with open(RESUME_PATH, "rb") as f:
-                file_data = f.read()
-
-            msg.add_attachment(
-                file_data,
-                maintype="application",
-                subtype="pdf",
-                filename="python_resume.pdf"
-            )
-
-            # ── Send ──────────────────────────────────────────────────────────
-            smtp.send_message(msg)
-            print(f"Mail sent to {recipient}")
-
-            # ── Update jobs.csv immediately after confirmed send ──────────────
-            mark_job_sent(metadata["job_id"], jobs_rows, jobs_fieldnames)
-            print(f"  jobs.csv marked Sent: {metadata['job_id']}")
-
-            # ── Write success log ─────────────────────────────────────────────
-            write_success_log(folder, recipient, subject, metadata["job_id"])
-
-        except Exception as e:
-            print(f"Failed: {folder} — {e}")
-            # Lock stays in place intentionally. If you're sure the send never
-            # reached Gmail, manually delete sending.lock to re-queue the folder.
-
+save_success_log(success_rows)
 print("\nAll mails processed.")
 
 
-# =============================================================================
-# STEP 2 — MOVE SENT FOLDERS
-# =============================================================================
+# =========================================
+# STEP 2 — MOVING SENT FOLDERS
+# =========================================
 
-print()
-print("=" * 50)
+print("\n==================================================")
 print("STEP 2 — Moving sent folders")
-print("=" * 50)
+print("==================================================")
 
-if not os.path.exists(SUCCESS_LOG_PATH):
-    print("No success log found — nothing to move")
-else:
-    with open(SUCCESS_LOG_PATH, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows   = list(reader)
+for row in success_rows:
+    folder = row.get("folder", "").strip()
+    if not folder:
+        continue
 
-    for row in rows:
-        if row["moved"] == "yes":
-            continue
-        try:
-            folder      = row["folder"]
-            source      = os.path.join(PENDING_PATH, folder)
-            destination = os.path.join(SENT_PATH, folder)
+    src = os.path.join(PENDING_PATH, folder)
+    dst = os.path.join(SENT_PATH, folder)
 
-            if os.path.exists(source):
-                shutil.move(source, destination)
-                print(f"Moved {folder}")
-            else:
-                print(f"Already moved (skipping): {folder}")
+    if os.path.exists(src):
+        if os.path.exists(dst):
+            shutil.rmtree(dst)
+        shutil.move(src, dst)
+        print(f"Moved {folder} to sent_mails")
 
-            row["moved"] = "yes"
+    row["moved"] = "yes"
 
-        except Exception as e:
-            print(f"Failed moving {row['folder']} — {e}")
-
-    with open(SUCCESS_LOG_PATH, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
-        writer.writeheader()
-        writer.writerows(rows)
-
-    print("\nMove complete.")
+save_success_log(success_rows)
+print("\nMove complete.")
 
 
-# =============================================================================
-# STEP 3 — UPDATE GOOGLE SHEET VIA WEBHOOK
-# =============================================================================
+# =========================================
+# STEP 3 — UPDATING SHEET VIA WEBHOOK
+# =========================================
 
-print()
-print("=" * 50)
+print("\n==================================================")
 print("STEP 3 — Updating sheet via webhook")
-print("=" * 50)
+print("==================================================")
 
-if not os.path.exists(SUCCESS_LOG_PATH):
-    print("No success log found — nothing to update")
-else:
-    with open(SUCCESS_LOG_PATH, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows   = list(reader)
+for row in success_rows:
+    if row.get("sheet_updated", "").strip().lower() == "yes":
+        continue
 
-    for row in rows:
-        if row["sheet_updated"] == "yes":
-            continue
-        try:
-            json_data = json.dumps({
-                "email":  row["email"],
-                "job_id": row["job_id"],
-                "status": "Sent"
-            }).encode("utf-8")
+    if not WEBHOOK_URL:
+        print("WEBHOOK_URL not set, skipping webhook update.")
+        break
 
-            request = urllib.request.Request(
-                WEBHOOK_URL,
-                data=json_data,
-                headers={"Content-Type": "application/json"}
-            )
-            urllib.request.urlopen(request)
+    try:
+        webhook_data = {
+            "email": row["email"],
+            "job_id": row["job_id"],
+            "company": row.get("company", ""),
+            "name": row.get("name", ""),
+            "role": row.get("role", ""),
+            "object_id": row.get("object_id", ""),
+            "status": "Sent"
+        }
 
-            print(f"Updated sheet for {row['email']}")
-            row["sheet_updated"] = "yes"
+        json_data = json.dumps(webhook_data).encode("utf-8")
+        request = urllib.request.Request(
+            WEBHOOK_URL,
+            data=json_data,
+            headers={"Content-Type": "application/json"}
+        )
+        urllib.request.urlopen(request).read()
+        row["sheet_updated"] = "yes"
+        print(f"Updated sheet for {row['email']}")
 
-        except Exception as e:
-            print(f"Failed webhook for {row['email']} — {e}")
+    except Exception as e:
+        print(f"Failed webhook for {row['email']}: {e}")
 
-    with open(SUCCESS_LOG_PATH, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
-        writer.writeheader()
-        writer.writerows(rows)
-
-    print("\nSheet update complete.")
+save_success_log(success_rows)
+print("\nSheet update complete.")

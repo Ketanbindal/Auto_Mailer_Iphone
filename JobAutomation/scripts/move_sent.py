@@ -1,86 +1,41 @@
-import os
 import csv
+import os
 import shutil
 
 from shared import *
 
-# =========================
-# READ SUCCESS LOG
-# =========================
+if not os.path.exists(SUCCESS_LOG_PATH):
+    print("No success log found, skipping.")
+    exit()
 
-with open(
-    SUCCESS_LOG_PATH,
-    newline='',
-    encoding='utf-8'
-) as file:
-
+with open(SUCCESS_LOG_PATH, newline="", encoding="utf-8") as file:
     reader = csv.DictReader(file)
-
+    fieldnames = reader.fieldnames
     rows = list(reader)
 
-# =========================
-# MOVE FOLDERS
-# =========================
+if not rows:
+    print("No folders to move.")
+    exit()
 
 for row in rows:
-
-    if row["moved"] == "yes":
-
+    folder = row.get("folder", "").strip()
+    if not folder:
         continue
 
-    try:
+    src = os.path.join(PENDING_PATH, folder)
+    dst = os.path.join(SENT_PATH, folder)
 
-        folder = row["folder"]
+    if os.path.exists(src):
+        if os.path.exists(dst):
+            shutil.rmtree(dst)
+        shutil.move(src, dst)
+        print(f"Moved {folder} to sent_mails")
 
-        source = os.path.join(
-            PENDING_PATH,
-            folder
-        )
+    row["moved"] = "yes"
 
-        destination = os.path.join(
-            SENT_PATH,
-            folder
-        )
-
-        if os.path.exists(source):
-
-            shutil.move(
-                source,
-                destination
-            )
-
-            print(
-                f"Moved {folder}"
-            )
-
-        row["moved"] = "yes"
-
-    except Exception as e:
-
-        print(
-            f"Failed moving {folder}"
-        )
-
-        print(e)
-
-# =========================
-# SAVE UPDATED LOG
-# =========================
-
-with open(
-    SUCCESS_LOG_PATH,
-    "w",
-    newline='',
-    encoding='utf-8'
-) as file:
-
-    writer = csv.DictWriter(
-        file,
-        fieldnames=rows[0].keys()
-    )
-
+with open(SUCCESS_LOG_PATH, "w", newline="", encoding="utf-8") as file:
+    writer = csv.DictWriter(file, fieldnames=fieldnames or rows[0].keys())
     writer.writeheader()
-
     writer.writerows(rows)
 
 print("\nMove complete.")
